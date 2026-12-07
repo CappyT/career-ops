@@ -219,16 +219,17 @@ export function extractPostedAt(job) {
 // csod.mjs / successfactors.mjs.
 /** @param {any} job */
 export function extractLocation(job) {
+  const str = (v) => (typeof v === 'string' ? v.trim() : '');
   const list = Array.isArray(job?.requisitionLocations) ? job.requisitionLocations : [];
   const out = [];
   for (const loc of list) {
     const nameCode = loc?.nameCode;
-    let label = (nameCode?.shortName || nameCode?.longName || '').trim();
+    let label = str(nameCode?.shortName) || str(nameCode?.longName);
     if (!label) {
       const addr = loc?.address;
-      const city = (addr?.cityName || '').trim();
-      const region = (addr?.countrySubdivisionLevel1?.codeValue || '').trim();
-      const country = (addr?.country?.codeValue || '').trim();
+      const city = str(addr?.cityName);
+      const region = str(addr?.countrySubdivisionLevel1?.codeValue);
+      const country = str(addr?.country?.codeValue);
       label = [city, region, country].filter(Boolean).join(', ');
     }
     if (label && !out.includes(label)) out.push(label);
@@ -248,6 +249,8 @@ export function extractLocation(job) {
  * @returns {{min?: number, max?: number, currency?: string} | null}
  */
 export function extractSalary(job) {
+  const salaryRange = findCustomField(job?.customFieldGroup, 'stringFields', 'SalaryRange')?.stringValue;
+  if (typeof salaryRange === 'string' && /\bhour(?:ly)?\b|\bper\s+hour\b/i.test(salaryRange)) return null;
   const range = job?.payGradeRange;
   const minAmt = range?.minimumRate?.amountValue;
   const maxAmt = range?.maximumRate?.amountValue;
@@ -266,11 +269,9 @@ export function extractSalary(job) {
   // "$50,000 - $70,000"). Extract whatever numbers are present; a single
   // number becomes both min and max, two or more become the low/high of the
   // set (order-independent — some tenants write "up to $X" style strings).
-  const salaryRange = findCustomField(job?.customFieldGroup, 'stringFields', 'SalaryRange')?.stringValue;
   const symbolOrCode = findCustomField(job?.customFieldGroup, 'stringFields', 'CurrencySymbolOrCode')?.stringValue;
   if (typeof salaryRange === 'string' && salaryRange.trim()) {
-    if (/\bhour(?:ly)?\b|\bper\s+hour\b/i.test(salaryRange)) return null;
-    const nums = (salaryRange.match(/[\d,]+(?:\.\d+)?/g) || [])
+    const nums = (salaryRange.match(/\d[\d,]*(?:\.\d+)?/g) || [])
       .map((n) => Number(n.replace(/,/g, '')))
       .filter((n) => Number.isFinite(n));
     if (nums.length > 0) {

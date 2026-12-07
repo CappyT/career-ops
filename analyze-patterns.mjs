@@ -311,7 +311,7 @@ const ADVANCED_STATUSES = new Set(['responded', 'assessment', 'interview', 'offe
 
 // Print order for the CONVERSION FUNNEL summary. A status absent here is
 // silently omitted from the printed funnel, so this must track states.yml.
-const FUNNEL_ORDER = ['evaluated', 'applied', 'responded', 'assessment', 'interview', 'offer', 'hired', 'rejected', 'discarded', 'skip'];
+const FUNNEL_ORDER = ['evaluated', 'speculative', 'applied', 'responded', 'assessment', 'interview', 'offer', 'hired', 'rejected', 'discarded', 'skip'];
 
 function normalizeList(value) {
   if (Array.isArray(value)) return value.map(v => String(v).trim()).filter(Boolean);
@@ -406,32 +406,136 @@ function buildViaChannelAnalysis(submitted, isAdvanced, minSample = MIN_VENDOR_N
 // Canonical display spelling keyed by lowercased alias, so "react native" /
 // "NODEJS" collapse into one bucket rather than one per case variant.
 const TECH_CANONICAL = new Map([
-  'JavaScript', 'TypeScript', 'Python', 'Ruby', 'Java', 'Go', 'Rust',
-  'React Native', 'React', 'Angular', 'Django', 'Flask', 'Rails', 'PHP',
-  'Laravel', 'Symfony', 'Kotlin', 'Swift', 'C++', 'C#', '.NET', 'MongoDB',
-  'MySQL', 'PostgreSQL', 'Redis', 'GraphQL', 'REST', 'AWS', 'GCP', 'Azure',
-  'Docker', 'Kubernetes', 'Terraform', 'Supabase', 'Inngest',
+  'JavaScript', 'TypeScript', 'Python', 'Ruby', 'Java', 'Rust',
+  'React Native', 'React', 'Angular', 'Next.js', 'Django', 'Flask', 'FastAPI',
+  'Rails', 'PHP', 'Laravel', 'Symfony', 'Kotlin', 'Swift',
+  'C++', 'C#', '.NET', 'MongoDB', 'MySQL', 'PostgreSQL', 'Elasticsearch', 'Redis',
+  'Snowflake', 'BigQuery', 'Databricks', 'Airflow', 'dbt', 'gRPC',
+  'GraphQL', 'REST', 'AWS', 'GCP', 'Azure', 'Docker', 'Kubernetes', 'Terraform',
+  'CI/CD', 'PyTorch', 'TensorFlow', 'Supabase', 'Inngest',
 ].map(t => [t.toLowerCase(), t]));
 TECH_CANONICAL.set('node.js', 'Node.js').set('nodejs', 'Node.js');
 TECH_CANONICAL.set('vue.js', 'Vue.js').set('vuejs', 'Vue.js');
+TECH_CANONICAL.set('next.js', 'Next.js').set('nextjs', 'Next.js');
+TECH_CANONICAL.set('reactjs', 'React').set('react.js', 'React');
+TECH_CANONICAL.set('golang', 'Go');
+TECH_CANONICAL.set('k8s', 'Kubernetes');
+TECH_CANONICAL.set('postgres', 'PostgreSQL');
+TECH_CANONICAL.set('mongo', 'MongoDB');
+TECH_CANONICAL.set('c sharp', 'C#');
+TECH_CANONICAL.set('dotnet', '.NET');
+TECH_CANONICAL.set('cicd', 'CI/CD').set('ci cd', 'CI/CD');
 
 // (?<!\w) / (?!\w) lookarounds, NOT \b: a trailing \b never matches after a
 // symbol edge, so "C++", "C#" and ".NET" — three of the most common stacks —
-// were silently never extracted, vanishing from the tech-gap rollup and the
-// "filter out roles requiring X" recommendation. Same symbol-edge fix that
-// skill-extract.mjs and upskill.mjs already carry. Ordered longest-first
-// (React Native before React) so the specific alternative wins at a position.
-const TECH_MENTION_RE = /(?<!\w)(JavaScript|TypeScript|Python|Ruby|Java|Go|Rust|Node\.?js|React Native|React|Angular|Vue\.?js|Django|Flask|Rails|PHP|Laravel|Symfony|Kotlin|Swift|C\+\+|C#|\.NET|MongoDB|MySQL|PostgreSQL|Redis|GraphQL|REST|AWS|GCP|Azure|Docker|Kubernetes|Terraform|Supabase|Inngest)(?!\w)/gi;
+// were silently never extracted. Bare "Go" stays OUT of this case-insensitive
+// pattern so prose ("ready to go", "go-to-market", "GO") never false-fires;
+// GO_MENTION_RE below handles exact-case "Go" safely in a separate pass.
+const TECH_MENTION_RE = /(?<!\w)(JavaScript|TypeScript|Python|Ruby|Java|Golang|Rust|Node\.?js|React Native|ReactJS|React\.js|React|Angular|Vue\.?js|Next\.?js|NextJS|Django|Flask|FastAPI|Rails|PHP|Laravel|Symfony|Kotlin|Swift|C\+\+|C#|C Sharp|\.NET|dotnet|MongoDB|Mongo|MySQL|PostgreSQL|Postgres|Elasticsearch|Redis|Snowflake|BigQuery|Databricks|Airflow|dbt|gRPC|GraphQL|REST|AWS|GCP|Azure|Docker|Kubernetes|k8s|Terraform|CI\/CD|CICD|PyTorch|TensorFlow|Supabase|Inngest)(?!\w)/gi;
+// Case-insensitive spelling of a literal word, so "Go-To-Market" and "Go To
+// Market" read as prose too while the "Go" itself stays exact-case.
+const ci = (w) => w.replace(/[a-z]/gi, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`);
+// "Go-based" is the language; "Go-to-market" and friends are prose compounds.
+const GO_COMPOUND_PROSE = `(?!-(?:${ci('to')}-|${['getter', 'between', 'live', 'ahead', 'around', 'kart'].map(ci).join('|')})\\b)`;
+const GO_PROSE_NEXT = ['live', 'ahead', 'beyond', 'deeper', 'back', 'forward', 'through', 'on-?site'].map(ci).join('|');
+const GO_MENTION_RE = new RegExp(String.raw`(?<!\w)Go(?!\w)${GO_COMPOUND_PROSE}(?!\s+(?:${ci('to')}|${GO_PROSE_NEXT})\b)`, 'g');
+// "using Go to build ..." names the language even though "Go to" alone is
+// imperative prose ("Go to production ownership"): a language-use word before
+// Go lets the "to" through, unless the phrase is the "go to market" idiom.
+const GO_USE_WORDS = [['using'], ['in'], ['with'], ['of'], ['writing'], ['write'], ['knowing'], ['know'], ['proficient', 'in'], ['experience', 'in'], ['experience', 'with']]
+  .map(ws => ws.map(ci).join('\\s+')).join('|');
+const GO_USE_RE = new RegExp(String.raw`(?<=\b(?:${GO_USE_WORDS})\s+)Go(?!\w)${GO_COMPOUND_PROSE}(?!\s+(?:${GO_PROSE_NEXT})\b)(?!\s+${ci('to')}\s+${ci('market')}\b)`, 'g');
+// Words that are also ordinary English. They count as a technology only in the
+// spelling the technology uses (REST, Swift) and not before a prose noun that
+// makes them an adjective ("Swift turnaround"); "the rest of the week" and
+// "swift turnaround" must never read as a stack requirement.
+const AMBIGUOUS_TECH = new Map([['rest', 'REST'], ['swift', 'Swift'], ['rails', 'Rails'], ['ruby', 'Ruby'], ['java', 'Java']]);
+// A lowercase "rest" or "swift" is still the technology when the next word
+// says so ("rest API", "swift programming").
+const AMBIGUOUS_TECH_CONTEXT = {
+  rest: /^\s+(?:apis?|services?|endpoints?|architecture|backends?|clients?|framework|interfaces?)\b/i,
+  // "guard rails", "rails against" and "a cup of java" / "ruby red" are prose;
+  // a lowercase rails/ruby/java names the stack only when the next words say
+  // so ("rails framework", "ruby on rails", "java developer", "java 17").
+  rails: /^\s+(?:framework|developers?|development|engineers?|engineering|apps?|applications?|code|api|backends?|web|projects?|experience|\d+)\b/i,
+  ruby: /^\s+(?:on\s+rails\b|developers?|development|engineers?|engineering|programming|gems?|code|backends?|experience)/i,
+  java: /^\s+(?:developers?|development|engineers?|engineering|programming|code|backends?|spring(?:boot)?|jdk|jvm|ee|se|experience|\d+)\b/i,
+  // "swift programming" names the language outright. "swift development",
+  // "swift engineers" and the like name it too, unless the phrase goes on as an
+  // adjective ("swift development cycles", "swift code reviews").
+  swift: new RegExp(
+    String.raw`^\s+(?:(?:programming|ios|language|codebase|swiftui)\b|(?:development|developers?|engineers?|engineering|apps?|code)\b(?!\s+(?:of(?!\s+(?:ios|ipados|macos|watchos|swiftui|mobile|apps?|applications?|software|iphone)\b)|cycles?|turnaround|delivery|iterations?|reviews?|sprints?|loops?|pace|releases?|response|feedback|process|strateg(?:y|ies)|plans?)\b))`,
+    'i'),
+};
+// "ruby on rails" names both stacks even all-lowercase: the rails half carries
+// no following tech word, so the context rule above cannot see it. The Rails
+// mention is added from the "ruby on " prefix, deduped by index below.
+const RUBY_ON_RAILS_RE = /(?<=\bruby\s+on\s+)rails(?!\w)/gi;
+// "ruby red" is a colour, whatever the capitalization.
+// The one exception is the data structure: "Ruby red-black tree" is not the colour.
+// Any other "red-..." (red-colored, red-hot) and any "red" word stays prose.
+const RUBY_PROSE_NEXT = /^\s+red\b(?!-black(?:-tree)?\b)/i;
+// An all-caps JAVA / RUBY / RAILS is a deliberate spelling, not lowercase prose.
+const SHOUTED_TECH = new Set(['java', 'ruby', 'rails']);
+// A lowercase java / ruby / rails also names the stack in a skills phrase
+// ("lack of java", "experience with rails") or in a list next to another
+// technology ("java, spring", "python, java", "ruby/rails").
+const STACK_LEAD_IN = /(?:\b(?:lack\s+of|knowledge\s+of|experience\s+(?:with|in)|proficien(?:t|cy)\s+(?:in|with)|skills?\s+(?:in|with)|expertise\s+(?:in|with)|familiar(?:ity)?\s+with|background\s+in|strong|missing|without))\s+(?:(?:and|or)\s+)?$/i;
+const LIST_SEP = String.raw`\s*(?:,|/|&|\+|\band\b|\bor\b)\s*(?:(?:and|or)\s+)?`;
+const LIST_AFTER = new RegExp(`^${LIST_SEP}(${TECH_MENTION_RE.source}|spring(?:\\s*boot)?)`, 'i');
+const LIST_BEFORE = new RegExp(`(${TECH_MENTION_RE.source})${LIST_SEP}$`, 'i');
+/** Is the tech word a plain, unambiguous technology (not itself a lowercase ambiguous word)? */
+function isPlainTech(word) {
+  const lower = word.toLowerCase();
+  // java / ruby / rails vouch for one another in a list ("ruby/rails"); rest and
+  // swift do not, since they are ordinary words more often than not.
+  return !AMBIGUOUS_TECH.has(lower) || word === AMBIGUOUS_TECH.get(lower) || SHOUTED_TECH.has(lower);
+}
+/** Does a lowercase ambiguous word sit in a skills phrase or a list of technologies? */
+function inStackList(text, start, end) {
+  if (STACK_LEAD_IN.test(text.slice(0, start))) return true;
+  const after = LIST_AFTER.exec(text.slice(end));
+  if (after && isPlainTech(after[1])) return true;
+  const before = LIST_BEFORE.exec(text.slice(0, start));
+  return Boolean(before && isPlainTech(before[1]));
+}
+const SWIFT_PROSE_NEXT = /^\s+(?:turnaround|response|reply|delivery|action|decision|resolution|execution|onboarding|hiring|feedback|progress|growth|learner|learners|mover|movers|pace|paced|moving)\b/i;
 
 /**
  * Canonical tech names mentioned in a gap description.
  * @param {string} description
- * @returns {string[]} Canonical tech names, one entry per mention (may repeat).
+ * @returns {string[]} Canonical tech names, one entry per mention in source order (may repeat).
  */
-function extractTechMentions(description) {
-  const matches = String(description ?? '').match(TECH_MENTION_RE);
-  if (!matches) return [];
-  return matches.map(m => TECH_CANONICAL.get(m.toLowerCase()) || m);
+export function extractTechMentions(description) {
+  const text = String(description ?? '');
+  const hits = [];
+  for (const m of text.matchAll(TECH_MENTION_RE)) {
+    const exact = AMBIGUOUS_TECH.get(m[0].toLowerCase());
+    if (exact) {
+      const tail = text.slice(m.index + m[0].length);
+      const lower = m[0].toLowerCase();
+      const shouted = SHOUTED_TECH.has(lower) && m[0] === m[0].toUpperCase();
+      if (m[0] !== exact && !shouted && !AMBIGUOUS_TECH_CONTEXT[lower]?.test(tail)
+        && !(SHOUTED_TECH.has(lower) && inStackList(text, m.index, m.index + m[0].length))) continue;
+      if (exact === 'Swift' && SWIFT_PROSE_NEXT.test(text.slice(m.index + m[0].length))) continue;
+      if (exact === 'Ruby' && RUBY_PROSE_NEXT.test(text.slice(m.index + m[0].length))) continue;
+    }
+    hits.push({ index: m.index, tech: TECH_CANONICAL.get(m[0].toLowerCase()) || m[0] });
+  }
+  const goAt = new Set();
+  for (const m of text.matchAll(RUBY_ON_RAILS_RE)) {
+    if (hits.some((h) => h.index === m.index)) continue;
+    hits.push({ index: m.index, tech: 'Rails' });
+  }
+  for (const re of [GO_MENTION_RE, GO_USE_RE]) {
+    for (const m of text.matchAll(re)) {
+      if (goAt.has(m.index)) continue;
+      goAt.add(m.index);
+      hits.push({ index: m.index, tech: 'Go' });
+    }
+  }
+  if (hits.length === 0) return [];
+  return hits.sort((a, b) => a.index - b.index).map(h => h.tech);
 }
 
 /**
@@ -570,6 +674,7 @@ requirement_importance:
     ['https://acme.wd1.myworkdayjobs.com/en-US/careers/job/R-1', 'workday'],
     ['https://careers.icims.com/jobs/9/x', 'icims'],
     ['https://jobs.dayforcehcm.com/en-US/co/CANDIDATEPORTAL/jobs/1', 'dayforce'],
+    ['https://acme.breezy.hr/p/abc-backend', 'breezy'],
     ['https://careers.example.com/jobs/1', 'careers.example.com'],
     ['not a url', null],
     ['', null],
@@ -579,6 +684,8 @@ requirement_importance:
     const got = atsVendorOf(url);
     if (got !== expected) failures.push(`atsVendorOf(${JSON.stringify(url)}) → ${JSON.stringify(got)}, expected ${JSON.stringify(expected)}`);
   }
+  // A vendor the shared detector knows for scan routing stays outside the analysis scope.
+  if (knownAtsVendorOf('https://acme.breezy.hr/p/abc-backend') !== null) failures.push('knownAtsVendorOf widened past VENDOR_ANALYSIS_SCOPE to breezy');
 
   // Report header fields survive the locale they were written in. French output
   // puts a space before the colon and accents "Archétype"; both used to make the
@@ -803,6 +910,31 @@ requirement_importance:
   if (classifyRemote('US-only remote') !== 'geo-restricted') {
     failures.push('classifyRemote geo-restricted precedence regressed');
   }
+  // Chinese Block A values (language.output: zh-CN) used to read as 'unknown'.
+  for (const [value, want] of [
+    ['远程为主：“可远程，仅限中国大陆境内”', 'regional remote'],
+    ['混合办公，每周 3 天到岗，新加坡', 'hybrid/onsite'],
+    ['每周 4 天到岗，不支持纯远程', 'hybrid/onsite'],
+    ['全球远程', 'global remote'],
+    ['全遠端', 'regional remote'],
+    // A negated requirement is not an onsite one.
+    ['全球远程，无需到岗', 'global remote'],
+    ['远程，不需要到岗', 'regional remote'],
+    ['無需進辦公室，全球遠端', 'global remote'],
+    // Every global rule runs before either regional fallback.
+    ['全球远程（fully remote）', 'global remote'],
+  ]) {
+    if (classifyRemote(value) !== want) failures.push(`classifyRemote('${value}') → '${classifyRemote(value)}', expected '${want}'`);
+  }
+  for (const [description, want] of [
+    ['工作地点冲突：上海徐汇每周 4 天到岗且不支持纯远程', 'geo-restriction'],
+    ['每周 4 天到岗，不支持纯远程', 'onsite-requirement'],
+    ['要求 8 年以上经验，年限不足', 'seniority-mismatch'],
+    ['薪资上限低于底线', 'other'],
+  ]) {
+    const got = extractBlockerType({ description, severity: 'hard stop' });
+    if (got !== want) failures.push(`extractBlockerType('${description}') → '${got}', expected '${want}'`);
+  }
 
   // Reports-root containment: a legit link stays inside reports/, a crafted
   // traversal link escapes root and must be rejected before parseReport. join()
@@ -1002,8 +1134,10 @@ const REPORT_ARCHETYPE_RE = new RegExp(
 );
 
 function parseReport(reportPath) {
-  const content = readTextIfExists(reportPath);
-  if (content === null) return null;
+  const raw = readTextIfExists(reportPath);
+  if (raw === null) return null;
+  // Reports saved with CRLF endings: the gap-table pattern's `.*?\n` cannot cross a CR.
+  const content = raw.replace(/\r\n?/g, '\n');
   const report = {
     company: null,
     role: null,
@@ -1061,11 +1195,15 @@ function parseReport(reportPath) {
   // Extract Block A table (Role Summary) — works with both EN and ES headers
   // Archetype cell may be labeled "Archetype", "Arquetipo", or "Detected archetype" (drift from EN translation).
   const blockARegex = /\|\s*(?:Detected\s+)?(?:Archetype|Arquetipo)\s*\|\s*(.*?)\s*\|/i;
-  const seniorityRegex = /\|\s*(?:Seniority|Nivel|Level)\s*\|\s*(.*?)\s*\|/i;
-  const remoteRegex = /\|\s*(?:Remote|Remoto|Location)\s*\|\s*(.*?)\s*\|/i;
-  const teamRegex = /\|\s*(?:Team|Team size|Equipo)\s*\|\s*(.*?)\s*\|/i;
+  // The Chinese labels are the ones modes/zh/oferta.md and modes/zh-TW/oferta.md
+  // gloss each Block A row with, which is what a `language.output: zh-CN` report
+  // writes in the label cell. Without them every such report read as remote /
+  // seniority / team "unknown".
+  const seniorityRegex = /\|\s*(?:Seniority|Nivel|Level|资深程度|資深程度)\s*\|\s*(.*?)\s*\|/i;
+  const remoteRegex = /\|\s*(?:Remote|Remoto|Location|工作模式)\s*\|\s*(.*?)\s*\|/i;
+  const teamRegex = /\|\s*(?:Team|Team size|Equipo|团队规模|團隊規模)\s*\|\s*(.*?)\s*\|/i;
   const compRegex = /\|\s*(?:Comp|Salary|Salario|Listed salary)\s*\|\s*(.*?)\s*\|/i;
-  const domainRegex = /\|\s*(?:Domain|Dominio|Industry)\s*\|\s*(.*?)\s*\|/i;
+  const domainRegex = /\|\s*(?:Domain|Dominio|Industry|(?:技术)?领域|(?:技術)?領域)\s*\|\s*(.*?)\s*\|/i;
 
   // Fallback: report header field `Archetype: ...` (newer reports use this).
   const headerArchRegex = REPORT_ARCHETYPE_RE;
@@ -1151,12 +1289,21 @@ function classifyRemote(raw) {
   if (/\b(us[- ]?only|canada[- ]?only|residents only|usa only|us residents|canada residents)\b/.test(lower)) return 'geo-restricted';
   if (/\bargentina\s+remote\s+only\b/.test(lower)) return 'geo-restricted';
   if (/\b(hybrid|on-?site|office|columbus|cape town|relocat)\b/.test(lower)) return 'hybrid/onsite';
+  // Chinese values carry no word boundaries, so they are matched as plain
+  // substrings. "不支持远程" is checked here, before the remote bucket below
+  // reads its "远程". A negated requirement ("无需到岗", "不需要坐班") is not
+  // an onsite one.
+  if (/(?<!(?:无|無|不)(?:需|須|须|必|用)要?)(?:混合|现场|現場|到岗|到崗|坐班|进办公室|進辦公室)|不支持(?:纯|純)?(?:远程|遠端|遠程)/.test(lower)) return 'hybrid/onsite';
+  // Every global rule runs before either regional fallback, so a mixed value
+  // such as "全球远程（fully remote）" is not caught by the English "remote".
   // (?<!\w)/(?!\w) not \b: the "70+" signal ends in "+", and a trailing \b
   // never matches after a symbol edge, so "remote in 70+ countries" fell
   // through to the weaker 'regional remote' bucket. Word alternatives behave
   // identically under either boundary, so this only rescues the "70+" case.
   if (/(?<!\w)(global|anywhere|worldwide|no restrict|70\+|work from anywhere)(?!\w)/.test(lower)) return 'global remote';
+  if (/全球(?:远程|遠端|遠程)|不限地[点點區区]/.test(lower)) return 'global remote';
   if (/\b(remote|latam|americas|brazil|fully remote)\b/.test(lower)) return 'regional remote';
+  if (/远程|遠端|遠程|居家办公|居家辦公/.test(lower)) return 'regional remote';
   return 'unknown';
 }
 
@@ -1170,7 +1317,7 @@ function classifyCompanySize(teamSize) {
   if (!teamSize) return 'unknown';
   const lower = teamSize.toLowerCase();
   // Extract numbers
-  const nums = lower.match(/[\d,]+/g);
+  const nums = lower.match(/\d[\d,]*/g);
   if (nums) {
     const max = Math.max(...nums.map(n => parseInt(n.replace(/,/g, ''))));
     if (max <= 50) return 'startup';
@@ -1183,14 +1330,21 @@ function classifyCompanySize(teamSize) {
 }
 
 // --- Extract hard blocker keywords from gaps ---
-function extractBlockerType(gap) {
-  const desc = gap.description.toLowerCase();
-  const sev = gap.severity.toLowerCase();
+export function extractBlockerType(gap) {
+  const rawDesc = String(gap?.description ?? '');
+  const desc = rawDesc.toLowerCase();
+  const sev = String(gap?.severity ?? '').toLowerCase();
   if (sev.includes('nice') || sev.includes('soft')) return null; // skip soft gaps
   if (/\b(residency|us[- ]only|canada|location|visa|geo|country|region)\b/.test(desc)) return 'geo-restriction';
-  if (/\b(javascript|typescript|python|ruby|java|go|rust|node|react|angular|vue|django|flask|rails)\b/.test(desc)) return 'stack-mismatch';
+  // Check exact-case Go / shared tech mentions before fallback short keywords so
+  // English phrases ("ready to go on-site", "go-to-market") never shadow onsite-requirement.
+  if (extractTechMentions(rawDesc).length > 0 || /\b(node|vue)\b/.test(desc)) return 'stack-mismatch';
   if (/\b(senior|staff|lead|principal|director|manager|head)\b/.test(desc)) return 'seniority-mismatch';
   if (/\b(hybrid|on-?site|office|relocat)\b/.test(desc)) return 'onsite-requirement';
+  // Chinese hard stops, in the same order as the English checks above.
+  if (/签证|簽證|工作许可|工作許可|地点|地點|地域|国家|國家|迁居|遷居|搬迁|搬遷/.test(desc)) return 'geo-restriction';
+  if (/年限|资深|資深|职级|職級|级别|級別/.test(desc)) return 'seniority-mismatch';
+  if (/混合|到岗|到崗|坐班|现场|現場|不支持(?:纯|純)?(?:远程|遠端|遠程)/.test(desc)) return 'onsite-requirement';
   return 'other';
 }
 
@@ -1228,12 +1382,26 @@ function discardReasonKey(label) {
   return label.trim().toLowerCase().replace(/[\s-]+/g, '_');
 }
 
+// An id followed by a note ("geo_restriction: relocation to Singapore") is
+// still that id. The text before the first colon is matched by the same
+// spelling rule and the note is dropped; a label is cut nowhere else.
+function canonicalDiscardReason(label, vocabulary) {
+  if (!vocabulary) return null;
+  const key = discardReasonKey(label);
+  if (vocabulary.has(key)) return key;
+  const colon = label.search(/[:：]/);
+  if (colon < 1) return null;
+  const head = discardReasonKey(label.slice(0, colon));
+  return vocabulary.has(head) ? head : null;
+}
+
 /**
  * Forecasts stay separate from recorded outcomes (#2785). The base is tracker
  * entries whose linked report explicitly supplies prediction data, including
  * an empty list; a missing or malformed field is unknown, not an empty forecast.
  * All statuses remain eligible: advancing later does not erase a prediction.
- * Only canonical ids from templates/discard-reasons.yml enter the shares. Every
+ * Only canonical ids from templates/discard-reasons.yml enter the shares; an id
+ * followed by a colon and a note counts as that id. Every
  * other label is listed under `predictedDiscardReasonOther` with its own
  * spelling (case and surrounding whitespace normalized) and is never counted
  * in `predictedDiscardReasonStats`.
@@ -1269,8 +1437,8 @@ export function buildPredictedDiscardReasonSignals(enriched, vocabulary = loadDi
     const canonical = new Set();
     const other = new Set();
     for (const reason of reasons) {
-      const key = discardReasonKey(reason);
-      if (vocabulary?.has(key)) canonical.add(key);
+      const key = canonicalDiscardReason(reason, vocabulary);
+      if (key) canonical.add(key);
       else other.add(reason);
     }
     for (const reason of canonical) counts.set(reason, (counts.get(reason) || 0) + 1);

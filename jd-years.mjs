@@ -41,18 +41,23 @@
  *      only when every one of them is out of reach. A bar with an
  *      "equivalent combination" route, or read from a listing description
  *      rather than the full JD, is shown but never drops.
+ *
+ * A JD in Chinese states the same bar as "5年以上工作经验", "3-5年" or
+ * "至少三年". Those are read by the same steps with their own patterns (see
+ * "Chinese" below); the figure counts only when experience is named with it.
  */
 
 import {
   jdHtmlToText,
   fetchJdViaKnownApi,
+  resolveJdApi,
   normalizeAshbyJob,
   normalizeGreenhouseJob,
   normalizeLeverJob,
   normalizeSmartRecruitersJob,
   normalizeWorkdayJob,
 } from './browser-extract.mjs';
-import { resolveAtsApi, JD_TEXT_API_ATS, throttleProviderRequest } from './liveness-api.mjs';
+import { JD_TEXT_API_ATS, throttleProviderRequest } from './liveness-api.mjs';
 import { fetchJsonWithRetry, makeHttpCtx } from './providers/_http.mjs';
 
 /**
@@ -83,22 +88,31 @@ const WORD_NUMBERS = /** @type {Record<string, number>} */ ({
   zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8,
   nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
   sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20,
+  thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90,
 });
-const NUM = `(?:\\d{1,2}(?:\\.\\d)?|${Object.keys(WORD_NUMBERS).join('|')})`;
-// "five (5)" — a spelled number restated in digits.
-const RESTATED = `(?:\\s*\\(\\s*\\d{1,2}\\s*\\+?\\s*\\))?`;
+// "twenty-five", "thirty one", "twenty\u2013five" (en dash): a tens word plus a
+// unit. Matched before the bare words so "twenty-five years" is not read as
+// "twenty" or as "five".
+const TENS_WORDS = ['twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'];
+const COMPOUND_NUMBER = `(?:${TENS_WORDS.join('|')})[\\s\u2013\u2014-]+(?:one|two|three|four|five|six|seven|eight|nine)`;
+const NUM = `(?:\\d{1,2}(?:\\.\\d)?|${COMPOUND_NUMBER}|${Object.keys(WORD_NUMBERS).join('|')})`;
+// "five (5)" or "5 (five)" — a number restated in the other spelling.
+const RESTATED = `(?:\\s*\\(\\s*(?:\\d{1,2}|${Object.keys(WORD_NUMBERS).join('|')})\\s*\\+?\\s*\\))?`;
 const PLUS = `(?:\\s*\\+|[\\s-]*plus\\b)?`;
-const OR_MORE = `(?:\\s+or\\s+(?:more|greater|longer))?`;
+const OR_MORE = `(?:\\s+(?:or\\s+(?:more|greater|longer|higher|above|over)|and\\s+(?:above|up|over|more)))?`;
 
 const MENTION_RE = new RegExp(
   `\\b(between\\s+)?(${NUM})${RESTATED}${PLUS}${OR_MORE}`
-  + `(?:\\s*(?:-|–|—|to|and)\\s*(${NUM})${RESTATED}${PLUS})?`
+  + `(?:\\s*((?:[-–—]\\s*to\\s*[-–—]?|[-–—~～]|to\\s*[-–—]?|and))\\s*(${NUM})${RESTATED}${PLUS})?`
   + `[\\s-]*(years?|yrs?|months?)\\b`,
   'gi',
 );
 // "a year of experience", "one full year". Only with experience named right
 // after it: "$100K a year, depending on experience" is pay, not a bar.
 const SINGLE_YEAR_RE = /\b(?:a|an|one)\s+(?:full\s+)?year\b/gi;
+// A tens word right before a single-year match: the "one" is the tail of a
+// compound dropped by the 20-year cutoff ("twenty-one year"), not a bar.
+const TENS_BEFORE_YEAR_RE = new RegExp(`(?:${TENS_WORDS.join('|')})[\\s\\u2013\\u2014-]+$`, 'i');
 const SINGLE_YEAR_TRAIL = /^(?:'s|')?(?:\s+(?:of\s+)?(?:[\w/&-]+\s+){0,3}?(?:experience|exp)\b|\s+(?:in|as|working|managing|leading)\b)/i;
 
 // What may follow "years" for the mention to be about experience.
@@ -133,6 +147,11 @@ const CANDIDATE_VOICE = /\b(?:you|your|candidate|applicant|required|requirements
 
 const PREFERRED_CUE = /\b(?:prefer(?:red|ably|ence)?|nice[- ]to[- ]have|bonus|a (?:big |huge |strong )?plus|is a plus|are a plus|ideally|desired|desirable|advantageous|would be (?:great|nice|helpful|ideal)|is helpful|not required|extra credit|stand out)\b/gi;
 const TRAILING_PREFERRED = /\b(?:preferred|desired|desirable|a (?:big |huge |strong )?plus|nice[- ]to[- ]have|helpful|advantageous)\W*$/i;
+const YEARS_LABEL_RE = new RegExp(
+  `(\\b(?:total\\s+)?years?\\s+of\\s+(?:(?:relevant|professional|work|related|industry|minimum|required)\\s+){0,2}experience(?:\\s+required)?\\s*[:–—-]|\\bexperience\\s*\\(\\s*(?:in\\s+)?years\\s*\\)\\s*:?)\\s*(${NUM}\\b(?:\\s*(?:[-–—]|to)\\s*${NUM}\\b)?(?:\\s*\\+)?)(?!\\d|\\.\\d|\\s*(?:[-–—]|to)\\s*${NUM}\\b|\\s*(?:years?|yrs?|months?)\\b)`,
+  'i',
+);
+const TRAILING_FIGURE = /\b\d+(?:\.\d+)?\s*(?:\+|years?\b|yrs?\b)/i;
 const REQUIRED_CUE = /\b(?:require[ds]?|requirements?|minimum|must|at least|basic qualifications?|mandatory|essential|need(?:ed|s)?)\b/gi;
 
 const DEGREE_WORD = /\b(?:degree|bachelor'?s?|master'?s?|mba|ph\.?\s?d|doctorate|b\.?s\.?|b\.?a\.?|m\.?s\.?|m\.?a\.?|bsc|msc|undergraduate|graduate|advanced degree|diploma)\b/i;
@@ -154,10 +173,66 @@ const NO_EXPERIENCE_RE = /\bno (?:prior |previous )?(?:work |professional |indus
 const PREFERRED_HEADING = /\b(?:prefer|nice[- ]to[- ]have|good[- ]to[- ]have|great[- ]to[- ]have|bonus|desir|plus|ideal|extra credit|stand out|even better|would be (?:great|nice)|great if|added advantage|differentiat|love to see|also have)/i;
 const REQUIRED_HEADING = /\b(?:require|minimum|basic|must|qualif|what you(?:'ll)? (?:need|bring)|you (?:have|bring)|looking for|about you|who you are|experience|skills)/i;
 
+// ── Chinese ─────────────────────────────────────────────────────────
+// "5年以上", "3-5年", "三到五年", "至少3年", "3年+". The lookbehind keeps "21年"
+// out of "2021年"; the lookahead drops 年 that starts another word (年级, 年薪,
+// 5年内, 5年后, 3年制, 5年期).
+const ZH_DIGITS = '一二两三四五六七八九十';
+const ZH_NUM = `(?:\\d{1,2}(?:\\.\\d)?|[${ZH_DIGITS}]{1,3})`;
+const ZH_MENTION_RE = new RegExp(
+  `(?<![\\d.${ZH_DIGITS}百千万第])(${ZH_NUM})\\s*(\\+)?\\s*(?:(?:-|–|—|~|～|至|到)\\s*(${ZH_NUM})\\s*)?年(?![级代度前来薪终假龄份期间内制]|后(?![端台]))`,
+  'g',
+);
+// Text right after 年 that makes the figure a floor: "5年以上", "5年及以上",
+// "5年（含）以上", "5年+".
+const ZH_FLOOR_TRAIL = /^\s*(?:\+|(?:[（(]\s*含\s*[）)]\s*)?(?:及|或)?以上)/;
+const ZH_FLOOR_LEAD = /(?:至少|不少于|不低于|最少|起码)\s*$/;
+// The experience the figure counts.
+const ZH_EXPERIENCE = /经验|经历|工作年限|从业|工龄|經驗|經歷|從業|工齡/;
+// A ceiling ("5年以下", "不超过5年") or a time window ("近3年", "过去5年"): not a bar.
+const ZH_CEILING_LEAD = /(?:不超过|不多于|(?<!不)少于|(?<!不)低于|小于|最多|不满|未满|不足)\s*$/;
+const ZH_CEILING_TRAIL = /^\s*(?:及)?(?:以下|以内|之内)/;
+const ZH_WINDOW_LEAD = /(?:近|过去|未来|今后|此前|每|满|過去|未來)\s*$/;
+// The company's own history, or other people's experience. A bare 团队 is the
+// subject only when the verb follows it at once ("团队拥有10年以上行业经验");
+// "团队希望候选人拥有10年经验" is about the candidate.
+const ZH_NOT_CANDIDATE_LEAD = /(?:成立|创立|创办|上市|运营|深耕|沉淀|平均|創立|創辦)(?:已|了|至今|已经|已有|超过|逾)*\s*$|(?:我们|我司|本公司|公司|团队成员|创始人|创始团队|我們)[^，,；;。]{0,8}(?:拥有|具有|积累|有)[^，,；;。]{0,6}$|(?:团队|團隊)(?:已|已经|共|均|都)?(?:拥有|具有|具备|积累了?|有|擁有)[^，,；;。]{0,6}$/;
+// A contract, service or probation term: "合同期5年以上", "服务期不少于3年".
+// The word has to name the term itself, right before the figure:
+// "合同管理5年以上工作经验" is experience in managing contracts.
+const ZH_TERM_LEAD = /(?:合同期限?|合同年限|合约期限?|服务期限?|任期|聘期|聘用期|签约期?|试用期|有效期|合約期限?|服務期限?|簽約期?|試用期)(?:为|為|是|[:：]|至少|不少于|不低于|最少|\s)*$/;
+// "本科学历或5年以上工作经验": the years stand in for the degree, so they bind
+// only a candidate without it.
+const ZH_DEGREE_OR_LEAD = /(?:本科|硕士|博士|大专|专科|学士|研究生|学历|学位|碩士|大專|專科|學士|學歷|學位)[^，,；;。]{0,8}(?:或者?|或是)(?:具有|具备|拥有|有)?(?:同等|相当)?(?:至少|不少于|不低于)?\s*$/;
+const ZH_SUB_LEAD = /(?:其中|包括|包含)[^，,；;。]{0,8}$/;
+const ZH_PREFERRED_CUE = /优先|加分|更佳|尤佳|为佳|優先|為佳/;
+// "有3年以上经验的，优先考虑": the cue opens the next clause.
+const ZH_PREFERRED_NEXT = /^\s*(?:可|将|会|则|予以)?(?:优先|優先)|^\s*(?:是|为|可)?加分/;
+const ZH_REQUIRED_CUE = /要求|必须|需要|至少|不少于|不低于|最少|任职资格|任职条件|必須|任職資格|任職條件/;
+const ZH_DEGREE_WORD = /本科|硕士|博士|大专|专科|学士|研究生|碩士|大專|專科|學士/;
+const ZH_PREFERRED_HEADING = /加分|优先|優先/;
+const ZH_REQUIRED_HEADING = /(?:任职|岗位|职位|应聘|招聘|基本|任職|崗位|職位|應聘)(?:要求|资格|条件|資格|條件)|职位需求|岗位需求/;
+const CJK_RE = /[\u4e00-\u9fff]/;
+
+/** @param {string} raw "5", "2.5", "五", "十", "十五", "二十" */
+function zhNumber(raw) {
+  if (/^\d/.test(raw)) return Number(raw);
+  const digit = (/** @type {string} */ c) => (c === '两' ? 2 : '一二三四五六七八九'.indexOf(c) + 1);
+  const ten = raw.indexOf('十');
+  if (ten === -1) return raw.length === 1 ? digit(raw) : NaN;
+  if (ten > 1 || raw.length - ten > 2) return NaN;
+  return (ten === 1 ? digit(raw[0]) : 1) * 10 + (ten < raw.length - 1 ? digit(raw[ten + 1]) : 0);
+}
+
 /** @param {string} raw */
 function toNumber(raw) {
-  const key = raw.toLowerCase();
-  return key in WORD_NUMBERS ? WORD_NUMBERS[key] : Number(raw);
+  const key = raw.toLowerCase().trim();
+  if (Object.hasOwn(WORD_NUMBERS, key)) return WORD_NUMBERS[key];
+  const compound = key.split(/[\s\u2013\u2014-]+/);
+  if (compound.length === 2 && Object.hasOwn(WORD_NUMBERS, compound[0]) && Object.hasOwn(WORD_NUMBERS, compound[1])) {
+    return WORD_NUMBERS[compound[0]] + WORD_NUMBERS[compound[1]];
+  }
+  return Number(raw);
 }
 
 const LIST_MARKER = /^\s*(?:[-*•·]|\d+[.)])(?:\s+|$)/;
@@ -195,11 +270,12 @@ function toLines(input) {
 
 /**
  * Sentence split that leaves abbreviations ("B.S.", "e.g.", "U.S.") whole:
- * a break needs two word characters before the stop.
+ * a break needs two word characters before the stop. A Chinese full stop
+ * (。！？；) always ends a sentence.
  * @param {string} line
  */
 function sentences(line) {
-  return line.split(/(?<=[a-z0-9)]{2}[.!?])\s+(?=[A-Z("])|;\s+|\s+[•·]\s+/).map(s => s.trim()).filter(Boolean);
+  return line.split(/(?<=[a-z0-9)]{2}[.!?])(?<!\b(?:approx|appr|est|ca|min|max|no|vs|incl|excl)[.])\s+(?=[A-Z("0-9])|;\s+|\s+[•·]\s+|(?<=[。！？；])/).map(s => s.trim()).filter(Boolean);
 }
 
 /**
@@ -207,13 +283,45 @@ function sentences(line) {
  * @param {boolean} item the line was a list item
  */
 function headingKind(line, item) {
+  if (!CJK_RE.test(line)) return latinHeadingKind(line, item);
+  // "任职要求：", "加分项": a section name, alone on its line.
+  const bare = line.replace(/\s*[（(][^）)]*[）)]\s*/g, '').replace(/[:：]\s*$/, '').trim();
+  const colon = /[:：]\s*$/.test(line);
+  // A line that states a figure is a sentence, whatever opens it:
+  // "任职要求：五年以上经验" has no digit, and is not a heading.
+  if (bare.length <= 12 && !/\d|[。！？；，,:：]/.test(bare) && bare.search(ZH_MENTION_RE) === -1 && (colon || !item)) {
+    if (ZH_PREFERRED_HEADING.test(bare)) return 'preferred';
+    if (ZH_REQUIRED_HEADING.test(bare)) return 'required';
+  }
+  // Chinese has no spaces between words, so the word count below cannot tell
+  // a heading from a sentence. Without a colon, a line the parser does not
+  // know is an item, not a heading.
+  const latin = latinHeadingKind(line.replace(/：\s*$/, ':'), item);
+  return latin === 'other' && !colon ? null : latin;
+}
+
+/**
+ * The line states a figure: a digit, or a spelled-out count of years ("five
+ * years"). A short line holding either is a requirement, not a heading.
+ * @param {string} text
+ */
+function hasFigure(text) {
+  // A form value ("Years of experience: five") is a figure with the unit left off.
+  return /\d/.test(text) || text.search(MENTION_RE) !== -1 || YEARS_LABEL_RE.test(text);
+}
+
+/**
+ * @param {string} line
+ * @param {boolean} item the line was a list item
+ */
+function latinHeadingKind(line, item) {
   // "Preferred Qualifications (any 2 of the following)": the parenthetical
   // is an aside, not a figure.
   const bare = line.replace(/\s*\([^)]*\)\s*/g, ' ').trim();
   // A lead-in line that introduces a preferred list, however long ("It would
   // be great if you also have the following things").
-  if (bare.length <= 120 && !/\d/.test(bare) && PREFERRED_HEADING.test(bare) && /(?::|\bfollowing\b[\w\s]*)$/i.test(bare)) return 'preferred';
-  if (bare.length > 60 || /\d/.test(bare)) return null;
+  if (bare.length <= 120 && !hasFigure(bare) && PREFERRED_HEADING.test(bare) && /(?::|\bfollowing\b[\w\s]*)$/i.test(bare)) return 'preferred';
+  if (bare.length > 60 || hasFigure(bare)) return null;
   const words = bare.split(/\s+/).length;
   if (!/:$/.test(bare) && (words > 6 || /[.!?]$/.test(bare))) return null;
   // A digit only inside a parenthetical is allowed for a heading that names
@@ -221,7 +329,7 @@ function headingKind(line, item) {
   const known = PREFERRED_HEADING.test(bare) ? 'preferred'
     // "Additional Qualifications" may be required or preferred: unclear.
     : REQUIRED_HEADING.test(bare) && !/^additional\b/i.test(bare) ? 'required' : null;
-  if (/\d/.test(line) && !known) return null;
+  if (hasFigure(line) && !known) return null;
   // "Excellent communication skills" and "Experience in fintech" are items that
   // happen to hold a heading word. Read as Required, one under Preferred
   // Qualifications turned the bars after it into a confident drop. A colon
@@ -240,13 +348,41 @@ function headingKind(line, item) {
  * @returns {'required'|'preferred'|'unclear'}
  */
 function mentionKind(sentence, at, fallback) {
-  // A sentence that ends on the cue ("Minimum of 2 years ... preferred")
-  // qualifies the whole of itself, whatever word opened it.
-  if (TRAILING_PREFERRED.test(sentence)) return 'preferred';
   /** @type {{pos: number, kind: 'required'|'preferred'}[]} */
   const cues = [];
   for (const m of sentence.matchAll(PREFERRED_CUE)) cues.push({ pos: m.index ?? 0, kind: 'preferred' });
   for (const m of sentence.matchAll(REQUIRED_CUE)) cues.push({ pos: m.index ?? 0, kind: 'required' });
+  const trailing = TRAILING_PREFERRED.exec(sentence);
+
+  // "2 years required, 5 years preferred" and "10+ years (15+ preferred)":
+  // a cue sitting in the clause of its own figure is that figure's, not the
+  // other figures'. The clause is what lies between commas, semicolons and
+  // brackets.
+  // "five (5) years": a bracket that only repeats the figure is not a clause.
+  const bounds = [-1];
+  const echoed = [...sentence.matchAll(/\(\s*\d+\s*\)/g)].map(m => [m.index ?? 0, (m.index ?? 0) + m[0].length]);
+  for (const m of sentence.matchAll(/[,;()]/g)) {
+    const i = m.index ?? 0;
+    if (!echoed.some(([lo, hi]) => i >= lo && i < hi)) bounds.push(i);
+  }
+  bounds.push(sentence.length);
+  const clauseOf = (pos) => {
+    let i = 0;
+    while (i + 1 < bounds.length - 1 && bounds[i + 1] < pos) i++;
+    return i;
+  };
+  const own = clauseOf(at);
+  const inOwn = cues.filter(c => clauseOf(c.pos) === own);
+  if (inOwn.length > 0 && inOwn.every(c => c.kind === inOwn[0].kind)) return inOwn[0].kind;
+  // A hyphenated count ("a 3-person team") is not an experience figure,
+  // but a hyphenated year mention ("3-year experience") is one.
+  const hasFigure = (i) => new RegExp(`\\d+(?:\\.\\d)?(?!\\s*-(?!\\s*years?\\b)\\p{L})|\\b(?:${Object.keys(WORD_NUMBERS).join('|')})\\b`, 'iu').test(sentence.slice(bounds[i] + 1, bounds[i + 1]));
+  const foreignPreferred = (pos) => clauseOf(pos) !== own && hasFigure(clauseOf(pos));
+  if (trailing && !foreignPreferred(trailing.index ?? 0)) return 'preferred';
+  for (let i = cues.length - 1; i >= 0; i--) {
+    if (cues[i].kind === 'preferred' && foreignPreferred(cues[i].pos)) cues.splice(i, 1);
+  }
+
   if (cues.length === 0) {
     // Under a heading the parser does not know ("About the role",
     // "Responsibilities"), only a sentence addressed to the candidate is a bar.
@@ -259,12 +395,25 @@ function mentionKind(sentence, at, fallback) {
 }
 
 /**
+ * A form field names the unit in its label and leaves it off the value:
+ * "Years of experience: 5+", "Experience (in years): 3-5". Put the unit back so
+ * the same reading applies as for "Experience: 5+ years".
+ * @param {string} sentence
+ */
+function withYearsUnit(sentence) {
+  // A local global copy: the shared regex stays non-global for .test() callers.
+  const allLabels = new RegExp(YEARS_LABEL_RE.source, 'gi');
+  return sentence.replace(allLabels, (_m, label, num) => `${label} ${num} years`);
+}
+
+/**
  * Every experience mention in one sentence.
  * @param {string} sentence
  * @param {'required'|'preferred'|'unclear'} sectionKind
  * @returns {YearsMention[]}
  */
 function mentionsIn(sentence, sectionKind) {
+  sentence = withYearsUnit(sentence);
   if (NOT_A_REQUIREMENT.test(sentence)) return [];
   if (COMPANY_VOICE.test(sentence) && !CANDIDATE_VOICE.test(sentence)) return [];
   if (THIRD_PARTY_SENTENCE.test(sentence)) return [];
@@ -312,10 +461,9 @@ function mentionsIn(sentence, sectionKind) {
   };
 
   for (const m of sentence.matchAll(MENTION_RE)) {
-    const [whole, between, a, b, unit] = m;
+    const [whole, between, a, joiner, b, unit] = m;
     const at = m.index ?? 0;
     // "and" joins a range only after "between"; otherwise "3 and 5 years" is two bars.
-    const joiner = b ? whole.slice(whole.search(/(?:-|–|—|to|and)\s*/i)).match(/^(-|–|—|to|and)/i)?.[1] : null;
     if (b && joiner?.toLowerCase() === 'and' && !between) {
       consider(at + whole.length - (unit.length), at + whole.length, toNumber(b), null, unit);
       continue;
@@ -325,18 +473,82 @@ function mentionsIn(sentence, sectionKind) {
   for (const m of sentence.matchAll(SINGLE_YEAR_RE)) {
     const at = m.index ?? 0;
     if (found.some(f => at >= f.at && at < f.end)) continue;
+    if (TENS_BEFORE_YEAR_RE.test(sentence.slice(0, at))) continue;
     if (!SINGLE_YEAR_TRAIL.test(sentence.slice(at + m[0].length))) continue;
     consider(at, at + m[0].length, 1, null, 'year');
   }
+
+  const zh = sentence.includes('年') && ZH_EXPERIENCE.test(sentence) ? zhMentionsIn(sentence, sectionKind) : [];
+  found.push(...zh);
 
   // Degree-conditional alternatives: two or more overall bars in one sentence,
   // each with a degree named beside it.
   const overall = found.filter(f => f.scope === 'overall');
   if (overall.length >= 2) {
-    const withDegree = overall.filter(f => DEGREE_WORD.test(sentence.slice(Math.max(0, f.at - 45), f.end + 45)));
-    if (withDegree.length >= 2 && /\bor\b|\//i.test(sentence)) for (const f of withDegree) f.degreeAlt = true;
+    const withDegree = overall.filter(f => (zh.includes(f) ? ZH_DEGREE_WORD.test(clauseAround(sentence, f.at, f.end).text) : DEGREE_WORD.test(sentence.slice(Math.max(0, f.at - 45), f.end + 45))));
+    if (withDegree.length >= 2 && (zh.length ? withDegree.length === overall.length : /\bor\b|\//i.test(sentence))) for (const f of withDegree) f.degreeAlt = true;
   }
   return found.map(({ at: _at, end: _end, ...rest }) => rest);
+}
+
+/**
+ * The clause a span sits in: the text between the commas and stops around it.
+ * "、" joins a list inside one clause ("3年以上Java、Go开发经验").
+ * @param {string} sentence
+ * @param {number} at
+ * @param {number} end
+ */
+function clauseAround(sentence, at, end) {
+  const before = sentence.slice(0, at);
+  const start = Math.max(before.lastIndexOf('，'), before.lastIndexOf(','), before.lastIndexOf('；'), before.lastIndexOf(';'), before.lastIndexOf('。')) + 1;
+  const stop = sentence.slice(end).search(/[，,；;。]/);
+  const close = stop === -1 ? sentence.length : end + stop;
+  return { text: sentence.slice(start, close), start, close };
+}
+
+/**
+ * Experience mentions written in Chinese, in one sentence that names
+ * experience. A figure counts when its own clause names experience
+ * ("5年以上开发经验", "工作年限：3-5年"), or when it is written as a floor or a
+ * range and another clause does ("本科5年以上，硕士3年以上工作经验"). A bare
+ * "成立5年" or "合同期3年" is never read.
+ * @param {string} sentence
+ * @param {'required'|'preferred'|'unclear'} sectionKind
+ * @returns {Array<YearsMention & {at: number, end: number}>}
+ */
+function zhMentionsIn(sentence, sectionKind) {
+  /** @type {Array<YearsMention & {at: number, end: number}>} */
+  const found = [];
+  for (const m of sentence.matchAll(ZH_MENTION_RE)) {
+    const at = m.index ?? 0;
+    const end = at + m[0].length;
+    const floor = zhNumber(m[1]);
+    const ceiling = m[3] ? zhNumber(m[3]) : null;
+    if (Number.isNaN(floor) || Number.isNaN(ceiling) || floor > 20) continue;
+    const clause = clauseAround(sentence, at, end);
+    const lead = sentence.slice(clause.start, at);
+    const trail = sentence.slice(end, clause.close);
+    if (ZH_CEILING_LEAD.test(lead) || ZH_CEILING_TRAIL.test(trail)) continue;
+    if (ZH_WINDOW_LEAD.test(lead) || ZH_NOT_CANDIDATE_LEAD.test(lead) || ZH_TERM_LEAD.test(lead)) continue;
+    const floorShaped = Boolean(m[2]) || ceiling !== null || ZH_FLOOR_TRAIL.test(trail) || ZH_FLOOR_LEAD.test(lead);
+    if (!ZH_EXPERIENCE.test(clause.text) && !floorShaped) continue;
+    /** @type {YearsMention['kind']} */
+    let kind = sectionKind;
+    if (ZH_PREFERRED_CUE.test(clause.text) || ZH_PREFERRED_NEXT.test(sentence.slice(clause.close + 1))) kind = 'preferred';
+    else if (ZH_REQUIRED_CUE.test(sentence)) kind = 'required';
+    found.push({
+      floor,
+      ceiling: ceiling !== null && ceiling > floor ? ceiling : null,
+      kind,
+      scope: ZH_DEGREE_OR_LEAD.test(lead) && found.length === 0 ? 'degree-substitute'
+        : ZH_SUB_LEAD.test(lead) && found.some(f => f.scope === 'overall') ? 'sub' : 'overall',
+      degreeAlt: false,
+      quote: sentence.length > 220 ? `${sentence.slice(0, 217)}...` : sentence,
+      at,
+      end,
+    });
+  }
+  return found;
 }
 
 /** @param {number} n */
@@ -506,7 +718,7 @@ const JD_RETRY_POLICY = { retries: 2 };
  * @returns {Promise<string|null>}
  */
 export async function fetchJdText(url, { boardCache, ctx = makeHttpCtx() } = {}) {
-  const resolved = resolveAtsApi(url);
+  const resolved = resolveJdApi(url);
   if (!resolved || !JD_TEXT_API_ATS.has(resolved.ats)) return null;
   const normalize = JSON_JD[resolved.ats];
   if (!normalize) {

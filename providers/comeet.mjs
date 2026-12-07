@@ -22,7 +22,15 @@ function isComeetApiUrl(raw) {
   } catch {
     return false;
   }
-  return parsed.protocol === 'https:' && parsed.hostname === COMEET_API_HOST && parsed.pathname.startsWith('/careers-api/');
+  const hostname = parsed.hostname.replace(/\.$/, '').toLowerCase();
+  return (
+    parsed.protocol === 'https:' &&
+    !parsed.username &&
+    !parsed.password &&
+    (!parsed.port || parsed.port === '443') &&
+    hostname === COMEET_API_HOST &&
+    parsed.pathname.startsWith('/careers-api/')
+  );
 }
 
 /** @param {string} url */
@@ -34,11 +42,15 @@ function assertComeetUrl(url) {
     throw new Error(`comeet: invalid URL: ${redactToken(url)}`);
   }
   if (parsed.protocol !== 'https:') throw new Error(`comeet: URL must use HTTPS: ${redactToken(url)}`);
-  if (parsed.hostname !== COMEET_API_HOST)
+  if (parsed.username || parsed.password) throw new Error(`comeet: URL must not include credentials: ${redactToken(url)}`);
+  if (parsed.port && parsed.port !== '443') throw new Error(`comeet: unexpected port "${parsed.port}" in ${redactToken(url)}`);
+  const hostname = parsed.hostname.replace(/\.$/, '').toLowerCase();
+  if (hostname !== COMEET_API_HOST)
     throw new Error(`comeet: untrusted hostname "${parsed.hostname}" — must be ${COMEET_API_HOST}`);
   if (!parsed.pathname.startsWith('/careers-api/'))
     throw new Error(`comeet: URL path must be the careers-api endpoint: ${redactToken(url)}`);
-  return url;
+  parsed.hostname = hostname;
+  return parsed.href;
 }
 
 // Redact the per-tenant ?token= so neither the (informational, possibly-logged)
@@ -56,11 +68,12 @@ function redactToken(url) {
 
 /** @param {import('./_types.js').PortalEntry} entry */
 function resolveApiUrl(entry) {
-  if (isComeetApiUrl(entry.api)) return entry.api;
+  if (!entry || typeof entry !== 'object') return null;
+  if (isComeetApiUrl(entry.api)) return assertComeetUrl(entry.api);
   // Fall back to careers_url only when it already IS the full careers-api URL
   // (the branded www.comeet.com/jobs/... page carries no token, so it can't be
   // turned into an API call).
-  if (isComeetApiUrl(entry.careers_url)) return entry.careers_url;
+  if (isComeetApiUrl(entry.careers_url)) return assertComeetUrl(entry.careers_url);
   return null;
 }
 
@@ -113,7 +126,14 @@ export default {
  * @returns {Array<{title: string, url: string, company: string, location: string, postedAt?: number}>}
  */
 export function parseComeetResponse(json, companyName) {
-  const positions = Array.isArray(json) ? json : [];
+  // [] is an empty board. Any other body ({}, { error }, a bare string) is a
+  // changed or failing API and must not read as a board with no open roles
+  // (ADDING_A_PROVIDER.md, "Defensive parsing"; #6906).
+  if (!Array.isArray(json)) {
+    const got = json && typeof json === 'object' ? Object.keys(json).join(', ') : json === null ? 'null' : typeof json;
+    throw new Error(`comeet: unexpected response for ${companyName} — expected an array of positions, got: [${got}]`);
+  }
+  const positions = json;
   return positions
     .map(row => {
       // Coerce each row to a safe object so null / non-object members can't throw.
@@ -124,7 +144,7 @@ export function parseComeetResponse(json, companyName) {
         if (typeof rawUrl !== 'string' || !rawUrl) continue;
         try {
           const parsed = new URL(rawUrl);
-          if (parsed.protocol === 'https:') {
+          if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
             url = parsed.href;
             break;
           }
@@ -133,7 +153,7 @@ export function parseComeetResponse(json, companyName) {
         }
       }
 
-      const loc = j.location || {};
+      const loc = j.location && typeof j.location === 'object' ? j.location : {};
       const remote = loc.is_remote ? 'Remote' : '';
       const base = (typeof loc.name === 'string' && loc.name.trim()) ? loc.name.trim() : '';
       // Append "Remote" only when the base location doesn't already say so.

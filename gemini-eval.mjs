@@ -30,9 +30,10 @@ if (process.platform === 'win32') {
  * Model deprecation reference (per Google AI for Developers, May 2026):
  *   - gemini-2.0-flash       deprecated 2026-03-31  (do not use — generateContent 404)
  *   - gemini-2.0-flash-lite  deprecated 2026-03-31
- *   - gemini-2.5-flash       deprecated 2026-06-17
- *   - gemini-2.5-flash-lite  deprecated 2026-07-22
- *   - gemini-3.5-flash       prior Flash generation (still available)
+ *   - gemini-2.5-flash       routed to gemini-3.5-flash-lite from 2026-12-01
+ *   - gemini-2.5-pro         routed to gemini-3.8-flash from 2026-12-01
+ *   - gemini-2.5-flash-lite  not deprecated, no shutdown date announced
+ *   - gemini-3.5-flash       routed to gemini-3.6-flash
  *   - gemini-3.6-flash       current default (stable)
  *
  * Stable Gemini models follow a 12-month lifecycle from their release date.
@@ -46,7 +47,7 @@ import { createHash } from 'crypto';
 import { readFileSync, readdirSync, existsSync, writeFileSync, mkdirSync } from 'fs';
 import { join, dirname, resolve, relative, isAbsolute } from 'path';
 import { fileURLToPath } from 'url';
-import { TokenAccumulator, formatBreakdown } from './utils/token-tracker.mjs';
+import { TokenAccumulator, formatBreakdown, normalizeGeminiUsage } from './utils/token-tracker.mjs';
 import { redactIfEnabled } from './utils/privacy-filter.mjs';
 import {
   isPostingUrl, normalizedTrackerScore, parseScoreSummary, slugifyCompany, tsvSafe,
@@ -63,6 +64,7 @@ import {
 } from './reserve-report-num.mjs';
 import { buildBudgetedPrompt } from './lib/context-budget.mjs';
 import { loadYaml } from './lib/yaml-document.mjs';
+import { untrustedInput } from './lib/untrusted-input.mjs';
 
 // ---------------------------------------------------------------------------
 // Bootstrap: load .env before anything else
@@ -83,6 +85,7 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 // Paths
 // ---------------------------------------------------------------------------
 import { getCareerOpsRoot, getProfilePath, resolveTrackerPath } from './path-resolver.mjs';
+import { flagValue, hasFlag } from './lib/cli-flags.mjs';
 import { localToday } from './lib/local-today.mjs';
 import { withJdArchiveSection } from './lib/jd-archive-section.mjs';
 import { TSV_ADDITION_HEADER } from './tracker-parse.mjs';
@@ -177,7 +180,7 @@ if (existsSync(PATHS.profileYml)) {
     const rawModesDir = profile && profile.language && profile.language.modes_dir;
     if (rawModesDir) {
       const candidates = Array.isArray(rawModesDir) ? rawModesDir : [rawModesDir];
-      // AGENTS.md "Output Language vs Market Modes": the FIRST declared entry
+      // modes/_markets.md "Multiple simultaneous target markets": the FIRST declared entry
       // is always primary. Resolve IT first, before touching the rest — an
       // unusable primary falls back to the DEFAULT evaluation mode, and must
       // NEVER silently promote a later declared market into the primary slot
@@ -271,26 +274,50 @@ let saveReport = true;
 let noCompress = false;
 let contextOnly = false;
 
+// Value flags are read through lib/cli-flags.mjs, which sees both
+// `--flag value` and `--flag=value`. The loop that read them before matched each
+// flag only as its own token, so `--model=<id>` was skipped and the run used
+// GEMINI_MODEL or the default model, `--posting-url=...` left the report and the
+// tracker row without a URL, and `--file=...` was not read, each without a
+// word. A flag with an empty or missing value was skipped the same way; it now
+// stops the run before Gemini is called.
+const VALUE_FLAGS = ['--file', '--model', '--posting-url'];
+// Every occurrence is checked before any is used, so in `--model=a --model` the
+// second flag's missing value stops the run rather than going unnoticed.
+args.forEach((arg, i) => {
+  const flag = VALUE_FLAGS.find((name) => hasFlag([arg], name));
+  if (!flag) return;
+  const value = arg === flag ? args[i + 1] : flagValue([arg], flag);
+  if (value === undefined || !value.trim() || value.startsWith('--')) {
+    console.error(`❌  ${flag} requires a value`);
+    process.exit(1);
+  }
+});
+if (args.includes('--no-save')) saveReport = false;
+if (args.includes('--no-compress')) noCompress = true;
+if (args.includes('--context-only')) contextOnly = true;
+
+// One pass in argument order, as the loop this replaces made: each occurrence
+// is read for its own value, so a later `--model` overrides an earlier one and
+// `--file a.txt --file b.txt` reads b.txt. The JD is the --file contents and the
+// words that are not a flag's value; the word after a value flag in the space
+// form is that flag's value, not JD text.
 for (let i = 0; i < args.length; i++) {
-  if (args[i] === '--file' && args[i + 1]) {
-    const filePath = args[++i];
-    if (!existsSync(filePath)) {
-      console.error(`❌  File not found: ${filePath}`);
+  const arg = args[i];
+  const flag = VALUE_FLAGS.find((name) => hasFlag([arg], name));
+  if (!flag) {
+    if (!arg.startsWith('--')) jdText += (jdText ? '\n' : '') + arg;
+    continue;
+  }
+  const value = arg === flag ? args[++i] : flagValue([arg], flag);
+  if (flag === '--model') modelName = value;
+  else if (flag === '--posting-url') postingUrl = value;
+  else {
+    if (!existsSync(value)) {
+      console.error(`❌  File not found: ${value}`);
       process.exit(1);
     }
-    jdText = stripBom(readFileSync(filePath, 'utf-8')).trim();
-  } else if (args[i] === '--model' && args[i + 1]) {
-    modelName = args[++i];
-  } else if (args[i] === '--posting-url' && args[i + 1]) {
-    postingUrl = args[++i];
-  } else if (args[i] === '--no-save') {
-    saveReport = false;
-  } else if (args[i] === '--no-compress') {
-    noCompress = true;
-  } else if (args[i] === '--context-only') {
-    contextOnly = true;
-  } else if (!args[i].startsWith('--')) {
-    jdText += (jdText ? '\n' : '') + args[i];
+    jdText = stripBom(readFileSync(value, 'utf-8')).trim();
   }
 }
 
@@ -339,14 +366,17 @@ function readFile(path, label) {
 
 function validateEvaluationShape(text) {
   const issues = [];
+  // The letter must end the word: `## Analysis` is not Block A, nor `## Gaps`
+  // Block G (the /i flag would otherwise let any heading through). Same guard
+  // as openrouter-runner.mjs's validateEvaluationResponse().
   const requiredBlocks = [
-    ['A', /(?:^|\n)#{1,3}\s*(?:A[).:-]?|Block A\b)/im],
-    ['B', /(?:^|\n)#{1,3}\s*(?:B[).:-]?|Block B\b)/im],
-    ['C', /(?:^|\n)#{1,3}\s*(?:C[).:-]?|Block C\b)/im],
-    ['D', /(?:^|\n)#{1,3}\s*(?:D[).:-]?|Block D\b)/im],
-    ['E', /(?:^|\n)#{1,3}\s*(?:E[).:-]?|Block E\b)/im],
-    ['F', /(?:^|\n)#{1,3}\s*(?:F[).:-]?|Block F\b)/im],
-    ['G', /(?:^|\n)#{1,3}\s*(?:G[).:-]?|Block G\b)/im],
+    ['A', /(?:^|\n)#{1,3}\s*(?:A(?![A-Za-z0-9])[).:-]?|Block A\b)/im],
+    ['B', /(?:^|\n)#{1,3}\s*(?:B(?![A-Za-z0-9])[).:-]?|Block B\b)/im],
+    ['C', /(?:^|\n)#{1,3}\s*(?:C(?![A-Za-z0-9])[).:-]?|Block C\b)/im],
+    ['D', /(?:^|\n)#{1,3}\s*(?:D(?![A-Za-z0-9])[).:-]?|Block D\b)/im],
+    ['E', /(?:^|\n)#{1,3}\s*(?:E(?![A-Za-z0-9])[).:-]?|Block E\b)/im],
+    ['F', /(?:^|\n)#{1,3}\s*(?:F(?![A-Za-z0-9])[).:-]?|Block F\b)/im],
+    ['G', /(?:^|\n)#{1,3}\s*(?:G(?![A-Za-z0-9])[).:-]?|Block G\b)/im],
   ];
 
   for (const [label, pattern] of requiredBlocks) {
@@ -406,7 +436,7 @@ const ofertaPrompt = resolvedOfertaRel === CANONICAL_OFERTA_REL
 // agent has all declared candidates' vocabulary/legal-concept context, not just
 // the primary one. It must pick per-JD by market signal (hiring-entity
 // jurisdiction, currency, benefits/legal vocabulary), never by JD language alone
-// — see AGENTS.md "Output Language vs Market Modes".
+// — see modes/_markets.md "Multiple simultaneous target markets".
 for (const extraDir of extraModesDirs) {
   const extraLabel = join(extraDir, '_shared.md').replace(/\\/g, '/');
   const extraContent = readFile(join(CODE_ROOT, extraDir, '_shared.md'), extraLabel);
@@ -438,7 +468,7 @@ const { contextBody, budgetReport } = buildBudgetedPrompt({
   // still counted toward the budget once (#3950, as in openai-eval.mjs).
   jdInContext: false,
   noCompress,
-  maxTokens: 1_048_576, // gemini-2.5-flash context window
+  maxTokens: 1_048_576, // gemini-3.6-flash input token limit
 });
 
 if (contextOnly) {
@@ -503,6 +533,26 @@ LEGITIMACY: <High Confidence | Proceed with Caution | Suspicious>
 if (!contextOnly) {
 
 // ---------------------------------------------------------------------------
+// Ending a run after a request
+// ---------------------------------------------------------------------------
+// Once the request has been made, the run ends by setting the exit code and
+// letting the event loop drain, not with process.exit(). On Windows, some Node
+// versions can abort in process.exit() after a request (nodejs/node#56645), and
+// the run then ends with exit code 3221226505 instead of 1; ollama-eval.mjs has
+// the versions and the measurement (#7096).
+//
+// This is top-level code, so the caller awaits the promise returned here. It
+// never settles, so nothing after the await runs, and Node exits with
+// process.exitCode once nothing else is pending: an exit code that is already
+// set wins over the unsettled-await code 13. The unref'd timer still ends a run
+// that something holds open, without holding the process open itself.
+function exitWhenDrained(code) {
+  process.exitCode = code;
+  setTimeout(() => process.exit(code), 5_000).unref();
+  return new Promise(() => {});
+}
+
+// ---------------------------------------------------------------------------
 // Call Gemini API
 // ---------------------------------------------------------------------------
 console.log(`🤖  Calling Gemini (${modelName})... this may take 30-60 seconds.\n`);
@@ -531,20 +581,14 @@ try {
   // payload and the transmitted one are the same request. The SDK issues its own
   // global fetch, so the ambient interceptor is the backstop for anything this
   // reconstruction misses.
-  const userTurn = `JOB DESCRIPTION TO EVALUATE:\n\n${jdText}`;
+  const userTurn = untrustedInput(jdText);
   assertGoogleRequestAllowed({
     systemInstruction: systemPrompt,
     turns: [userTurn],
   });
   const result = await model.generateContent(userTurn);
   evaluationText = result.response.text();
-  const usage = {
-    prompt_tokens: result.response.usageMetadata?.promptTokenCount ?? 0,
-    completion_tokens: result.response.usageMetadata?.candidatesTokenCount ?? 0,
-    total_tokens: result.response.usageMetadata?.totalTokenCount ?? 0,
-    cached_tokens: result.response.usageMetadata?.cachedContentTokenCount ?? 0
-  };
-  tracker.record('evaluation', usage);
+  tracker.record('evaluation', normalizeGeminiUsage(result.response.usageMetadata));
 } catch (err) {
   const sanitizedMsg = (err.message || '').split(apiKey).join('[REDACTED]');
   console.error('❌  Gemini API error:', sanitizedMsg);
@@ -553,7 +597,7 @@ try {
   } else if (sanitizedMsg.includes('quota') || sanitizedMsg.includes('rate')) {
     console.error('    You may have hit the free-tier rate limit. Wait 60s and retry.');
   }
-  process.exit(1);
+  await exitWhenDrained(1);
 }
 
 evaluationText = normalizeEvaluationText(evaluationText, jdText);
@@ -563,7 +607,7 @@ try {
 } catch (err) {
   console.error('❌  Gemini output failed validation:', err.message);
   console.error('    No report was saved. Retry, lower temperature, or use the Claude pipeline for this JD.');
-  process.exit(1);
+  await exitWhenDrained(1);
 }
 
 // ---------------------------------------------------------------------------

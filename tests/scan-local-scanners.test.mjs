@@ -15,6 +15,7 @@ import {
   buildSeekUrl, parseSeekPage, extractReduxJson,
   scanSeekSearch, loadSearches as seekSearches,
 } from '../scan-seek.mjs';
+import { PORTAL_TOP_LEVEL_KEYS, portalTopLevelTypos } from '../validate-portals.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -315,6 +316,17 @@ test('seek searches config: minimal { keyword, location? } schema plus optional 
   assert.deepStrictEqual(seekSearches({}), []);
 });
 
+test('seek_searches is a registered portals.yml key, so a typo is reported', () => {
+  // Same class of bug as `tracked_companys` and the TopDev key: a valid list
+  // plus a `seek_searche` miss beside it used to validate clean, and the
+  // scanner would read the real list and silently ignore the extra search.
+  assert.ok(PORTAL_TOP_LEVEL_KEYS.includes('seek_searches'));
+  assert.deepStrictEqual(
+    portalTopLevelTypos({ seek_searches: [{ keyword: 'devops' }], seek_searche: [{ keyword: 'qa' }] }),
+    [{ key: 'seek_searche', suggestion: 'seek_searches' }],
+  );
+});
+
 // ── CLI ──────────────────────────────────────────────────────────────
 
 test('scan-seek.mjs: --help exits 0 without scanning; unknown flag, missing operand and invalid --daterange/--pages exit 1', () => {
@@ -332,3 +344,30 @@ test('scan-seek.mjs: --help exits 0 without scanning; unknown flag, missing oper
   assert.strictEqual(run('--pages', '0').status, 1);
 });
 
+
+test('local gate: a KK and a GK with the same stripped key are not deduped together', () => {
+  const open = { titleFilter: () => true, locationFilter: () => true, blacklist: new Map(), seen: new Set() };
+  const gate = createLocalGate({ gateOptions: open, seenRoles: new Set() });
+  const kk = { url: 'https://seek.test/job/1', company: '株式会社アカネ', title: 'Platform Engineer', location: 'Tokyo' };
+  assert.strictEqual(gate.check(kk), null);
+  assert.strictEqual(gate.check({ ...kk, url: 'https://seek.test/job/2' }), 'duplicate-role');
+  // Same title, same stripped key, different legal entity: admitted, not deduped.
+  const gk = { ...kk, url: 'https://seek.test/job/3', company: '合同会社アカネ' };
+  assert.strictEqual(gate.check(gk), null);
+  assert.strictEqual(gate.check({ ...gk, url: 'https://seek.test/job/4' }), 'duplicate-role');
+});
+
+test('local gate: a bare name dedupes against the abbreviated explicit form', () => {
+  const open = () => ({ titleFilter: () => true, locationFilter: () => true, blacklist: new Map(), seen: new Set() });
+  const gate = createLocalGate({ gateOptions: open(), seenRoles: new Set() });
+  const abbr = { url: 'https://seek.test/job/1', company: 'アカネ（株）', title: 'Platform Engineer', location: 'Tokyo' };
+  assert.strictEqual(gate.check(abbr), null);
+  assert.strictEqual(gate.check({ ...abbr, url: 'https://seek.test/job/2', company: 'アカネ' }), 'duplicate-role');
+  const gate2 = createLocalGate({ gateOptions: open(), seenRoles: new Set() });
+  const bare = { url: 'https://seek.test/job/3', company: 'アカネ', title: 'Platform Engineer', location: 'Tokyo' };
+  assert.strictEqual(gate2.check(bare), null);
+  assert.strictEqual(gate2.check({ ...bare, url: 'https://seek.test/job/4', company: '株式会社アカネ' }), 'duplicate-role');
+  // A bare name is compatible with either entity, so it dedupes against both;
+  // only two EXPLICIT conflicting forms (KK vs GK) stay separate.
+  assert.strictEqual(gate2.check({ ...bare, url: 'https://seek.test/job/5', company: '合同会社アカネ' }), 'duplicate-role');
+});

@@ -77,7 +77,7 @@ import { readFileSync, readdirSync, existsSync, mkdtempSync, mkdirSync, writeFil
 import { join, dirname, basename, relative, isAbsolute } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
-import { flagValue } from './lib/cli-flags.mjs';
+import { flagValue, validateFlags } from './lib/cli-flags.mjs';
 import { findCaptureForReport } from './jd-capture.mjs';
 import { getCareerOpsRoot } from './path-resolver.mjs';
 import { resolveColumns, parseTrackerRow, extractTrackerReportNumbers } from './tracker-parse.mjs';
@@ -105,7 +105,7 @@ const RETROACTIVE_TERMINAL_LABELS = new Set(['Rejected', 'Discarded', 'SKIP', 'H
 // is treated as an unfilled placeholder, not an archive — a bare heading
 // with nothing under it (or a one-line "(see URL above)" stub) should not
 // pass as verbatim JD text.
-const MIN_ARCHIVE_CHARS = 40;
+export const MIN_ARCHIVE_CHARS = 40;
 
 const USAGE = `Usage:
   node check-jd-archive.mjs                      # full JSON findings to stdout
@@ -117,14 +117,8 @@ const USAGE = `Usage:
   node check-jd-archive.mjs --self-test           # run the in-memory test suite
   node check-jd-archive.mjs --help                # print this usage block and exit`;
 
-// --- CLI args ---
-const args = process.argv.slice(2);
-const summaryMode = args.includes('--summary');
-const selfTestMode = args.includes('--self-test');
-const reportsDirArg = flagValue(args, '--reports-dir') ?? null;
-const jdsDirArg = flagValue(args, '--jds-dir') ?? null;
-const trackerArg = flagValue(args, '--tracker') ?? null;
-const noTrackerMode = args.includes('--no-tracker');
+const PATH_FLAGS = ['--reports-dir', '--jds-dir', '--tracker'];
+const KNOWN_FLAGS = [...PATH_FLAGS, '--summary', '--no-tracker', '--self-test', '--help', '-h'];
 
 // --- Report filename parsing ---
 // reports/{###}-{company-slug}-{YYYY-MM-DD}.md (AGENTS.md "Save report .md").
@@ -281,6 +275,11 @@ function isPathOnlyPointer(strippedSection) {
 // rejected here, not every possible "closed" phrasing — over-rejecting a
 // real archived-but-closed posting would be its own bug (#3829 analysis).
 const NON_CONTENT_MARKERS = [
+  {
+    category: 'service-unavailable',
+    reason: 'looks like a service interruption, not a posting',
+    re: /(?:Workday is currently unavailable|We are experiencing a service interruption|your service will be restored as quickly as possible)/i,
+  },
   {
     category: 'login-wall',
     reason: 'looks like a sign-in/login wall, not a posting',
@@ -628,7 +627,9 @@ export const hasMissingArchive = (findings) => findings.some((f) => f.type === '
 // a real counterparty and a real history, so having no record of what the role
 // asked for is a hole in the candidate's own archive — distinct from `SKIP` /
 // `Evaluated`, which were never applied to and are out of scope here.
-const SUBMITTED_LABELS = new Set(['Applied', 'Responded', 'Interview', 'Offer', 'Hired', 'Rejected']);
+// Assessment (#4317) sits between Responded and Interview: the application is
+// out, and the employer has answered with a test.
+const SUBMITTED_LABELS = new Set(['Applied', 'Responded', 'Assessment', 'Interview', 'Offer', 'Hired', 'Rejected']);
 
 /**
  * Applications that were SENT but have no archive of any kind.
@@ -1253,23 +1254,45 @@ function runSelfTest() {
 
 // --- Run (CLI only; guarded so the module is safely importable for tests) ---
 if (isMainModule(import.meta.url)) {
-  if (args.includes('--help') || args.includes('-h')) {
-    console.log(USAGE);
-    process.exit(0);
+  const args = process.argv.slice(2);
+  validateFlags(args, KNOWN_FLAGS, USAGE, {
+    valueFlags: PATH_FLAGS,
+    requireOperand: true,
+    usageExitCode: 2,
+  });
+
+  for (const flag of PATH_FLAGS) {
+    if (flagValue(args, flag) === '') {
+      console.error(`check-jd-archive: ${flag} requires a path`);
+      process.exit(2);
+    }
   }
 
-  if (selfTestMode) {
+  if (args.includes('--self-test')) {
     runSelfTest();
+  }
+
+  const reportsDirArg = flagValue(args, '--reports-dir');
+  const jdsDirArg = flagValue(args, '--jds-dir');
+  const trackerArg = args.includes('--no-tracker') ? null : flagValue(args, '--tracker');
+
+  // Missing explicit report or tracker paths would silently skip selected data.
+  // A missing capture directory is allowed because reports may embed their JDs.
+  for (const [flag, value] of [['--reports-dir', reportsDirArg], ['--tracker', trackerArg]]) {
+    if (value && !existsSync(value)) {
+      console.error(`check-jd-archive: ${flag} not found: ${value}`);
+      process.exit(2);
+    }
   }
 
   const reportsDir = reportsDirArg || DEFAULT_REPORTS_DIR;
   const jdsDir = jdsDirArg || DEFAULT_JDS_DIR;
-  const trackerPath = noTrackerMode ? null : (trackerArg || DEFAULT_TRACKER_PATH);
+  const trackerPath = trackerArg === null ? null : (trackerArg ?? DEFAULT_TRACKER_PATH);
 
   const result = checkJdArchive(reportsDir, jdsDir, { trackerPath });
   const unarchivedApplications = findUnarchivedApplications(trackerPath, reportsDir, jdsDir);
 
-  if (summaryMode) {
+  if (args.includes('--summary')) {
     printSummary(result);
     printUnarchivedApplications(unarchivedApplications);
   } else {
@@ -1282,5 +1305,8 @@ if (isMainModule(import.meta.url)) {
     }, null, 2));
   }
 
-  process.exit(hasMissingArchive(result.findings) ? 1 : 0);
+  // process.exitCode, not process.exit(): a write to a pipe can still be
+  // queued here (it is on macOS), and process.exit() drops it, so a result
+  // over the 64 KiB pipe buffer reached an agent's shell cut off mid-JSON.
+  process.exitCode = hasMissingArchive(result.findings) ? 1 : 0;
 }

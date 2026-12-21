@@ -223,6 +223,9 @@ const winArg = (s) =>
  * Task Scheduler's smallest restart interval is one minute, so a crash loop is
  * slower here than on the other two platforms.
  *
+ * The action starts the command through `conhost.exe --headless`, so no console window
+ * shows at logon.
+ *
  * `%` is refused: Task Scheduler expands %VARIABLE% in an action's arguments, and a
  * path containing one would be silently rewritten.
  */
@@ -232,7 +235,9 @@ export function renderTaskXml({ node, args, workDir, user }) {
       throw new Error(`a path containing "%" cannot be used in a scheduled task: ${value}`);
     }
   }
-  const argLine = args.map(winArg).join(" ");
+  // conhost.exe --headless runs the command with no console window; Task Scheduler
+  // would otherwise show one for a console program such as node.exe at every logon.
+  const argLine = ["--headless", node, ...args].map(winArg).join(" ");
   return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -276,7 +281,7 @@ export function renderTaskXml({ node, args, workDir, user }) {
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>${xmlEscape(node)}</Command>
+      <Command>conhost.exe</Command>
       <Arguments>${xmlEscape(argLine)}</Arguments>
       <WorkingDirectory>${xmlEscape(workDir)}</WorkingDirectory>
     </Exec>

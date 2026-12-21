@@ -159,18 +159,19 @@ test("the Task Scheduler definition runs at logon as the user, unelevated, and r
   assert.match(xml, /<ExecutionTimeLimit>PT0S<\/ExecutionTimeLimit>/);
   assert.match(xml, /<MultipleInstancesPolicy>IgnoreNew<\/MultipleInstancesPolicy>/);
   assert.match(xml, /<RestartOnFailure>\s*<Interval>PT1M<\/Interval>\s*<Count>255<\/Count>/);
-  assert.match(xml, /<Command>C:\\Program Files\\nodejs\\node\.exe<\/Command>/);
+  // The command starts through conhost.exe --headless, so no console window shows at logon.
+  assert.match(xml, /<Command>conhost\.exe<\/Command>/);
   // A space in a path needs quotes on the Windows command line; in XML text they are &quot;.
   assert.match(
     xml,
-    /<Arguments>&quot;C:\\career ops\\web\\scripts\\web-service\.mjs&quot; run --log &quot;C:\\career ops\\data\\web-service\.log&quot;<\/Arguments>/,
+    /<Arguments>--headless &quot;C:\\Program Files\\nodejs\\node\.exe&quot; &quot;C:\\career ops\\web\\scripts\\web-service\.mjs&quot; run --log &quot;C:\\career ops\\data\\web-service\.log&quot;<\/Arguments>/,
   );
   assert.match(xml, /<WorkingDirectory>C:\\career ops\\web<\/WorkingDirectory>/);
 });
 
 test("the Task Scheduler definition escapes XML and refuses a percent sign", () => {
   const xml = renderTaskXml({ node: "n", args: ["a&b"], workDir: "w", user: "u" });
-  assert.ok(xml.includes("<Arguments>a&amp;b</Arguments>"));
+  assert.ok(xml.includes("<Arguments>--headless n a&amp;b</Arguments>"));
   assert.throws(() => renderTaskXml({ node: "n", args: ["C:\\50%\\x"], workDir: "w", user: "u" }), /cannot be used in a scheduled task/);
 });
 

@@ -25,7 +25,7 @@ test('the marketplace installs the career-ops release tag of this version', () =
   assert.equal(marketplace.plugins.length, 1);
   assert.deepEqual(marketplace.plugins[0].source, {
     source: 'github',
-    repo: 'career-ops-hq/career-ops',
+    repo: 'CappyT/career-ops',
     ref: `career-ops-v${version}`,
   });
 });

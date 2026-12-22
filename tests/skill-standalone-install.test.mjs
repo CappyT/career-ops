@@ -76,7 +76,7 @@ test('the standalone branch looks for an install, asks before init and resumes t
     assert.ok(branch.includes(place), `standalone branch does not look in ${place}`);
   }
   // Pinned to the release (the Claude plugin directory blocks an unpinned npx); release-please bumps it.
-  const { version } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const { version } = JSON.parse(readFileSync(join(ROOT, 'scaffolder/package.json'), 'utf8'));
   assert.ok(branch.includes(`npx @santifer/career-ops@${version} init`), `standalone branch does not name the init command pinned to ${version}`);
   assert.doesNotMatch(branch, /npx @santifer\/career-ops init/, 'standalone branch has an unpinned init command');
   assert.match(branch, /Ask before running it/, 'standalone branch must ask before installing');

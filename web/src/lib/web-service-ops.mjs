@@ -139,6 +139,30 @@ function installSystemd(ctx, file, text) {
   out('To start it at boot instead of at login, run once: loginctl enable-linger "$USER"');
 }
 
+// Prints the PID of each `web-service.mjs run` process of this user. [wmisearcher] needs
+// no module: a PSModulePath inherited from PowerShell 7 breaks Get-CimInstance in 5.1.
+const FIND_RUNNERS = `$ErrorActionPreference = 'Stop'
+([wmisearcher]"SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'node.exe'").Get() |
+  Where-Object { $_.CommandLine -match 'web[\\\\/]scripts[\\\\/]web-service\\.mjs"? run( |$)' } |
+  ForEach-Object { $_.ProcessId }`;
+
+const TASKKILL_NOT_FOUND = 128;
+
+// `schtasks /End` ends conhost.exe only: the runner and the dashboard under it stay alive
+// and keep the port. So the runner's process tree is ended first.
+function stopTask(ctx) {
+  const { run } = ctx;
+  const found = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", FIND_RUNNERS]);
+  if (found.status !== 0) throw new Error(`could not look for the running dashboard: ${describe(found)}`);
+  for (const pid of found.stdout.split(/\s+/).filter((s) => /^\d+$/.test(s))) {
+    const killed = run("taskkill", ["/PID", pid, "/T", "/F"]);
+    if (killed.status !== 0 && killed.status !== TASKKILL_NOT_FOUND) {
+      throw new Error(`could not stop the running dashboard: ${describe(killed)}`);
+    }
+  }
+  run("schtasks", ["/End", "/TN", SERVICE.taskName]);
+}
+
 function installTask(ctx, text) {
   const { fs, run, out } = ctx;
   const name = SERVICE.taskName;
@@ -152,6 +176,8 @@ function installTask(ctx, text) {
   } finally {
     fs.rmSync(file, { force: true });
   }
+  // The task ignores a start while it runs, so a dashboard from an older version is stopped first.
+  stopTask(ctx);
   const started = run("schtasks", ["/Run", "/TN", name]);
   out(`Installed task "${name}" (Task Scheduler). It starts at logon and restarts if it exits.`);
   if (started.status !== 0) out(`It could not be started now (${describe(started)}); it will start at your next logon.`);
@@ -201,7 +227,7 @@ export function uninstallService(ctx) {
       out(`Task "${name}" is not installed.`);
       return;
     }
-    run("schtasks", ["/End", "/TN", name]);
+    stopTask(ctx);
     const deleted = run("schtasks", ["/Delete", "/TN", name, "/F"]);
     if (deleted.status !== 0) throw new Error(`schtasks /Delete failed: ${describe(deleted)}`);
     out(`Removed task "${name}".`);
@@ -222,7 +248,7 @@ export function restartService(ctx) {
   } else if (platform === "linux") {
     result = run("systemctl", ["--user", "restart", SERVICE.systemdUnit]);
   } else {
-    run("schtasks", ["/End", "/TN", SERVICE.taskName]);
+    stopTask(ctx);
     result = run("schtasks", ["/Run", "/TN", SERVICE.taskName]);
   }
   if (result.status !== 0) throw new Error(`restart failed (is the service installed?): ${describe(result)}`);

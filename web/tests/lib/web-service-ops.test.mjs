@@ -162,6 +162,8 @@ test("Windows install registers the task from a UTF-16 definition, then starts i
 
   assert.deepEqual(sb.calls.map((c) => c.split(" ").slice(0, 3).join(" ")), [
     "schtasks /Create /TN",
+    "powershell.exe -NoProfile -NonInteractive",
+    "schtasks /End /TN",
     "schtasks /Run /TN",
   ]);
   assert.match(sb.calls[0], /\/TN career-ops web \/XML .*career-ops-web-task\.xml \/F$/);
@@ -271,10 +273,14 @@ test("uninstall disables the Linux unit, removes the file and reloads", () => wi
   ]);
 }));
 
+// The lookup script is one long argument, so the comparisons keep only its command.
+const windowsCalls = (sb) => sb.calls.map((c) => (c.startsWith("powershell.exe ") ? "find runners" : c));
+
 test("uninstall ends and deletes the Windows task", () => withSandbox("win32", {}, async (sb) => {
   uninstallService(sb.ctx);
-  assert.deepEqual(sb.calls, [
+  assert.deepEqual(windowsCalls(sb), [
     "schtasks /Query /TN career-ops web /HRESULT",
+    "find runners",
     "schtasks /End /TN career-ops web",
     "schtasks /Delete /TN career-ops web /F",
   ]);
@@ -292,8 +298,35 @@ test("restart kickstarts launchd, restarts systemd and cycles the Windows task",
   });
   await withSandbox("win32", {}, async (sb) => {
     restartService(sb.ctx);
-    assert.deepEqual(sb.calls, ["schtasks /End /TN career-ops web", "schtasks /Run /TN career-ops web"]);
+    assert.deepEqual(windowsCalls(sb), ["find runners", "schtasks /End /TN career-ops web", "schtasks /Run /TN career-ops web"]);
   });
+});
+
+test("a Windows stop ends the process tree of each runner, because /End leaves it alive", () => withSandbox(
+  "win32",
+  { results: { "powershell.exe": [{ status: 0, stdout: "41\r\n42\r\n", stderr: "" }], "taskkill /PID 41": [{ status: 128, stdout: "", stderr: "not found" }] } },
+  async (sb) => {
+    restartService(sb.ctx);
+    assert.deepEqual(windowsCalls(sb), [
+      "find runners",
+      "taskkill /PID 41 /T /F",
+      "taskkill /PID 42 /T /F",
+      "schtasks /End /TN career-ops web",
+      "schtasks /Run /TN career-ops web",
+    ]);
+  },
+));
+
+test("a Windows stop that fails keeps the task and starts nothing", async () => {
+  for (const results of [
+    { "powershell.exe": [fail("no WMI")] },
+    { "powershell.exe": [{ status: 0, stdout: "41", stderr: "" }], "taskkill /PID 41": [fail("Access is denied")] },
+  ]) {
+    await withSandbox("win32", { results }, async (sb) => {
+      assert.throws(() => uninstallService(sb.ctx), /could not (look for|stop) the running dashboard: (no WMI|Access is denied)/);
+      assert.ok(!sb.calls.some((c) => /\/(Delete|Run)/.test(c)));
+    });
+  }
 });
 
 test("restart of a service that is not installed fails with a hint", () => withSandbox(
